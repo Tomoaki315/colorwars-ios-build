@@ -1,0 +1,118 @@
+# iOS版をGitHub ActionsのMacでビルドしてTestFlightに送る。
+# 公開リポジトリ Tomoaki315/colorwars-ios-build で動く(公開リポジトリはActionsのMacの時間が無料・無制限。2026-12-06に移した)。
+# 元は非公開のゲームのリポジトリの Tools/ios_build_repo にあり、変えたらそこを直してこちらへ写す。
+# 手元で Tools/ios_testflight.sh を実行すると、Unityが書き出したXcodeプロジェクトのzipがこのリポジトリの「ios-日時」のリリースに上がり、これが動く。
+# 公開されるのは送る間だけのzip(アプリの中身と同じもの)と実行のログ。ゲームのソース・資料はここに置かない。
+# 署名はApp Store Connect APIキーでXcodeに任せる(証明書とプロビジョニングプロファイルは自動で作られる)。
+# 必要なSecrets: APPLE_TEAM_ID / ASC_KEY_ID / ASC_ISSUER_ID / ASC_KEY_P8(手順は Docs/iOS_TestFlight.md)
+name: iOS TestFlight
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    # 後ろに | tail などを付けたコマンドが失敗しても止まるように(pipefail)
+    shell: bash
+
+jobs:
+  testflight:
+    if: startsWith(github.event.release.tag_name, 'ios-')
+    # App Store Connectへの送信はXcode 26以降(iOS 26 SDK)が必要。
+    # arm64のMac(macos-26・macos-15)は混んでいて割り当てられないことが続いた(2026-10-28〜29に4回、15分待って打ち切り)ので、
+    # IntelのMac(macos-15-intel)を使い、入っているXcode 26を選ぶ(「Xcodeを選ぶ」の手順)
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+      GH_TOKEN: ${{ github.token }}
+      TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+    steps:
+      - name: Xcodeを選ぶ
+        run: |
+          # 入っているXcode 26のうち一番新しいもの(macos-15の既定はXcode 16なので切り替える)
+          XCODE=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -n 1)
+          if [ -z "$XCODE" ]; then echo "Xcode 26が入っていない"; ls -d /Applications/Xcode*.app; exit 1; fi
+          sudo xcode-select -s "$XCODE/Contents/Developer"
+
+      - name: Xcodeプロジェクトを受け取る
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern 'ColorWars-iOS.zip'
+          unzip -q ColorWars-iOS.zip
+          xcodebuild -version
+
+      - name: APIキーを置く
+        env:
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/keys"
+          printf '%s\n' "$ASC_KEY_P8" > "$RUNNER_TEMP/keys/AuthKey_$ASC_KEY_ID.p8"
+          echo "KEY_PATH=$RUNNER_TEMP/keys/AuthKey_$ASC_KEY_ID.p8" >> "$GITHUB_ENV"
+
+      - name: Info.plistを整える
+        run: |
+          PLIST=iOS/Info.plist
+          PB=/usr/libexec/PlistBuddy
+          set_or_add() { $PB -c "Set :$1 $3" "$PLIST" 2>/dev/null || $PB -c "Add :$1 $2 $3" "$PLIST"; }
+          # TestFlightに送るたびにビルド番号を増やす。前のリポジトリでビルド25まで送ったので、実行番号に25を足す
+          set_or_add CFBundleVersion string "$((GITHUB_RUN_NUMBER + 25))"
+          # 独自の暗号化は使っていない(送信のたびの輸出規制の質問を省く)
+          set_or_add ITSAppUsesNonExemptEncryption bool false
+          # 「ファイル」アプリからリプレイ(Documents/Replays)を取り出せるようにする(実機で録ったリプレイをPCで照合する)
+          set_or_add UIFileSharingEnabled bool true
+          set_or_add LSSupportsOpeningDocumentsInPlace bool true
+          $PB -c "Print :CFBundleShortVersionString" -c "Print :CFBundleVersion" "$PLIST"
+
+      # アーカイブは署名せずに作り、次の「TestFlightに送る」で配布用に署名する。
+      # 自動署名のままアーカイブすると開発用のプロファイルが要り、それには登録した端末が必要になる(Macが無いので端末を登録していない)
+      - name: アーカイブ(ビルド)
+        run: |
+          xcodebuild archive \
+            -project iOS/Unity-iPhone.xcodeproj -scheme Unity-iPhone -configuration Release \
+            -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/ColorWars.xcarchive" \
+            DEVELOPMENT_TEAM="$TEAM_ID" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            > "$RUNNER_TEMP/archive.log" 2>&1 || { grep -E "error:|ARCHIVE FAILED" "$RUNNER_TEMP/archive.log" | head -50; tail -n 100 "$RUNNER_TEMP/archive.log"; exit 1; }
+          tail -n 20 "$RUNNER_TEMP/archive.log"
+
+      # 署名せずに作ったアーカイブのアプリには権限(entitlements)が入らず、次の配布用の署名はアプリが持つ権限を引き継ぐので、
+      # Sign in with Apple などが抜けてしまう(ビルド18で「Appleでサインイン」がエラー1000になった)。
+      # 権限ファイルを付けて仮の署名(ad-hoc)をしておき、配布用の署名で引き継がせる
+      - name: 権限を付ける
+        run: |
+          APP=$(ls -d "$RUNNER_TEMP/ColorWars.xcarchive/Products/Applications/"*.app | head -n 1)
+          ENT=iOS/Unity-iPhone/ColorWars.entitlements
+          cat "$ENT"
+          codesign --force --sign - --entitlements "$ENT" --timestamp=none "$APP"
+          codesign -d --entitlements - "$APP" 2>&1 | tee "$RUNNER_TEMP/ent.txt"
+          grep -q "com.apple.developer.applesignin" "$RUNNER_TEMP/ent.txt" || { echo "Sign in with Apple の権限が付いていない"; exit 1; }
+
+      - name: TestFlightに送る(配布用に署名)
+        run: |
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>destination</key><string>upload</string>
+            <key>teamID</key><string>$TEAM_ID</string>
+            <key>signingStyle</key><string>automatic</string>
+            <key>manageAppVersionAndBuildNumber</key><false/>
+          </dict>
+          </plist>
+          EOF
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/ColorWars.xcarchive" -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -exportPath "$RUNNER_TEMP/export" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$KEY_PATH" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+
+      - name: リリースを消す
+        if: success()
+        run: gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes

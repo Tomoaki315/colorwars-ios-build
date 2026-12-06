@@ -1,0 +1,4 @@
+# colorwars-ios-build
+
+iOS版をGitHub ActionsのMacでビルドしてTestFlightに送るためのリポジトリです。
+ゲームのソースはここにはありません。送るときだけ、書き出したXcodeプロジェクトのzipがリリースに上がり、送り終わると消えます。
